@@ -1,0 +1,58 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.so
+*.egg
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Virtual environments
+venv/
+env/
+.venv/
+ENV/
+
+# Environment variables
+.env
+.env.*
+!.env.example
+
+# ML Model (auto-generated, not committed)
+static/face_recognition_model.pkl
+
+# Face images (privacy — regenerated at runtime)
+static/faces/
+
+# Attendance CSV data (auto-generated daily)
+Attendance/*.csv
+!Attendance/.gitkeep
+
+# Haar Cascade (download separately or install via opencv-python)
+haarcascade_frontalface_default.xml
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Vercel
+.vercel/
+
+# Logs
+*.log
+npm-debug.log*
+
+# AI assistants
+.claude/
+.cursor/
+.gemini/
