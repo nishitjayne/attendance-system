@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Face Attendance</title>
+  <link rel="icon" href="/static/logo.svg">
+  <link rel="stylesheet" href="/static/style.css">
+  <script type="module" src="/static/page.js"></script>
+</head>
+<body>
+  <header>
+    <h1>Face Attendance</h1>
+    <a class="button quiet" href="/today.csv">Download CSV</a>
+  </header>
+  <main>
+    <section>
+      <div class="camera">
+        <video id="video" autoplay playsinline muted></video>
+        <canvas id="overlay"></canvas>
+      </div>
+      <p id="status" role="status">Starting the camera</p>
+      <button id="toggle" disabled>Start attendance</button>
+      <form id="enrol">
+        <h2>Add a person</h2>
+        <label>Name <input name="name" required maxlength="80" autocomplete="off"></label>
+        <label>Roll number <input name="roll" required maxlength="20" autocomplete="off"></label>
+        <label class="agree"><input type="checkbox" required> They agreed to have their face stored</label>
+        <button disabled>Take 5 pictures and save</button>
+      </form>
+    </section>
+    <section>
+      <h2><span id="present">0</span> of <span id="total">0</span> present today</h2>
+      <ul id="people"></ul>
+    </section>
+  </main>
+</body>
+</html>

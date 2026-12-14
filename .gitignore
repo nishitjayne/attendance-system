@@ -56,3 +56,11 @@ npm-debug.log*
 .claude/
 .cursor/
 .gemini/
+
+# made while running
+models/
+*.db
+# face photos from the first version
+static/faces/
+*.pkl
+Attendance/

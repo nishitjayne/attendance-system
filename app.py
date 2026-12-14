@@ -1,151 +1,139 @@
+"""Face attendance: enrol people with a webcam, then mark them present as they walk up."""
+import csv
+import io
+import sqlite3
+import threading
+from contextlib import closing
+from datetime import datetime
+from pathlib import Path
 
 import cv2
-import os
-from flask import Flask, request, render_template
-from datetime import date, datetime
 import numpy as np
-from sklearn.neighbors import KNeighborsClassifier
-import pandas as pd
-import joblib
+from flask import Flask, Response, jsonify, render_template, request
 
-app = Flask(__name__)
-
-nimgs = 10
-datetoday = date.today().strftime("%m_%d_%y")
-
-# Initialize the face detector
-face_detector = cv2.CascadeClassifier('haarcascade_frontalface_default.xml')
-
-# Check and create necessary directories
-for directory in ['Attendance', 'static', 'static/faces']:
-    if not os.path.exists(directory):
-        os.makedirs(directory)
-
-# Create a new attendance file if it doesn't exist
-attendance_file_path = f'Attendance/Attendance-{datetoday}.csv'
-if not os.path.exists(attendance_file_path):
-    with open(attendance_file_path, 'w') as f:
-        f.write('Name,Roll,Time')
+from faces import Faces, best_match
 
 
-def totalreg():
-    return len(os.listdir('static/faces'))
+class Refuse(Exception):
+    pass
 
 
-def extract_faces(img):
-    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    face_points = face_detector.detectMultiScale(gray, 1.2, 5, minSize=(20, 20))
-    return face_points
+def create_app(db_path=Path(__file__).parent / "attendance.db", faces=None):
+    app = Flask(__name__)
+    app.config["MAX_CONTENT_LENGTH"] = 8 * 1024 * 1024
+    app.config["MAX_FORM_MEMORY_SIZE"] = 64 * 1024
+    faces = faces or Faces()
+    lock = threading.Lock()  # the OpenCV models are not safe to share between requests
+
+    def connect():
+        db = sqlite3.connect(db_path)
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys = ON")
+        return closing(db)
+
+    with connect() as db, db:
+        db.execute("CREATE TABLE IF NOT EXISTS people (roll TEXT PRIMARY KEY, name TEXT NOT NULL, vectors BLOB NOT NULL)")
+        db.execute("""CREATE TABLE IF NOT EXISTS attendance (
+            day TEXT NOT NULL, roll TEXT NOT NULL REFERENCES people(roll) ON DELETE CASCADE, time TEXT NOT NULL,
+            PRIMARY KEY (day, roll))""")
+
+    def read_faces(upload):
+        image = cv2.imdecode(np.frombuffer(upload.read(), np.uint8), cv2.IMREAD_COLOR)
+        if image is None:
+            raise Refuse("That is not a picture")
+        biggest = max(image.shape[:2])
+        if biggest > 960:
+            image = cv2.resize(image, None, fx=960 / biggest, fy=960 / biggest)
+        with lock:
+            return faces.read(image)
+
+    def known_people(db):
+        return [(r["roll"], r["name"], np.frombuffer(r["vectors"], np.float32).reshape(-1, 128)) for r in db.execute("SELECT * FROM people")]
+
+    def day_rows(db):
+        day = datetime.now().strftime("%Y-%m-%d")
+        rows = db.execute("SELECT p.roll, p.name, a.time FROM people p LEFT JOIN attendance a ON a.roll = p.roll AND a.day = ? ORDER BY a.time IS NULL, a.time, p.roll", (day,))
+        return day, [dict(r) for r in rows]
+
+    @app.before_request
+    def same_site_only():
+        if request.method != "GET" and request.headers.get("Sec-Fetch-Site", "same-origin") != "same-origin":
+            return jsonify(error="Open the page itself to do that"), 403
+
+    @app.errorhandler(Refuse)
+    def refused(problem):
+        return jsonify(error=str(problem)), 400
+
+    @app.get("/")
+    def home():
+        return render_template("home.html")
+
+    @app.get("/api/today")
+    def today():
+        with connect() as db:
+            day, rows = day_rows(db)
+        return jsonify(day=day, people=rows)
+
+    @app.post("/api/people")
+    def enrol():
+        name, roll = request.form.get("name", "").strip(), request.form.get("roll", "").strip()
+        if not (0 < len(name) <= 80 and 0 < len(roll) <= 20):
+            raise Refuse("Enter a name and a roll number")
+        vectors = []
+        for photo in request.files.getlist("photos")[:10]:
+            found = read_faces(photo)
+            if len(found) > 1:
+                raise Refuse("Only one person in front of the camera, please")
+            vectors += [vector for _, vector in found]
+        if len(vectors) < 3:
+            raise Refuse("Could not see the face clearly. Face the light and try again")
+        vectors = np.array(vectors, np.float32)
+        with connect() as db, db:
+            if db.execute("SELECT 1 FROM people WHERE roll = ?", (roll,)).fetchone():
+                raise Refuse(f"Roll number {roll} is already enrolled")
+            twin = best_match(vectors.mean(axis=0) / np.linalg.norm(vectors.mean(axis=0)), known_people(db))
+            if twin:
+                raise Refuse(f"This face is already enrolled as {twin[1]}")
+            db.execute("INSERT INTO people VALUES (?, ?, ?)", (roll, name, vectors.tobytes()))
+        return jsonify(ok=True), 201
+
+    @app.delete("/api/people/<roll>")
+    def remove(roll):
+        with connect() as db, db:
+            gone = db.execute("DELETE FROM people WHERE roll = ?", (roll,)).rowcount
+        return ("", 204) if gone else (jsonify(error="No such person"), 404)
+
+    @app.post("/api/mark")
+    def mark():
+        if "photo" not in request.files:
+            raise Refuse("No picture was sent")
+        found = read_faces(request.files["photo"])
+        now = datetime.now()
+        seen = []
+        with connect() as db, db:
+            people = known_people(db)
+            for box, vector in found:
+                match = best_match(vector, people)
+                seen.append({"box": box, "name": match[1] if match else None})
+                if match:
+                    db.execute("INSERT OR IGNORE INTO attendance VALUES (?, ?, ?)", (now.strftime("%Y-%m-%d"), match[0], now.strftime("%H:%M:%S")))
+        return jsonify(faces=seen)
+
+    @app.get("/today.csv")
+    def download():
+        with connect() as db:
+            day, rows = day_rows(db)
+        out = io.StringIO()
+        writer = csv.writer(out)
+        writer.writerow(["Roll", "Name", "Status", "Time"])
+        # a leading quote stops Excel running a name like "=1+1" as a formula
+        safe = lambda text: "'" + text if text[:1] in "=+-@" else text
+        for r in rows:
+            writer.writerow([safe(r["roll"]), safe(r["name"]), "Present" if r["time"] else "Absent", r["time"] or ""])
+        return Response("﻿" + out.getvalue(), mimetype="text/csv", headers={"Content-Disposition": f"attachment; filename=attendance-{day}.csv"})
+
+    return app
 
 
-def identify_face(facearray):
-    model = joblib.load('static/face_recognition_model.pkl')
-    return model.predict(facearray)
-
-
-def train_model():
-    faces = []
-    labels = []
-    userlist = os.listdir('static/faces')
-    for user in userlist:
-        for imgname in os.listdir(f'static/faces/{user}'):
-            img = cv2.imread(f'static/faces/{user}/{imgname}')
-            resized_face = cv2.resize(img, (50, 50))
-            faces.append(resized_face.ravel())
-            labels.append(user)
-    faces = np.array(faces)
-    knn = KNeighborsClassifier(n_neighbors=5)
-    knn.fit(faces, labels)
-    joblib.dump(knn, 'static/face_recognition_model.pkl')
-
-
-def extract_attendance():
-    df = pd.read_csv(attendance_file_path)
-    names, rolls, times = df['Name'], df['Roll'], df['Time']
-    l = len(df)
-    return names, rolls, times, l
-
-
-def add_attendance(name):
-    username = name.split('_')[0]
-    userid = name.split('_')[1]
-    current_time = datetime.now().strftime("%H:%M:%S")
-    df = pd.read_csv(attendance_file_path)
-    if int(userid) not in list(df['Roll']):
-        with open(attendance_file_path, 'a') as f:
-            f.write(f'\n{username},{userid},{current_time}')
-
-
-@app.route('/')
-def home():
-    names, rolls, times, l = extract_attendance()
-    return render_template('home.html', names=names, rolls=rolls, times=times, l=l, totalreg=totalreg())
-
-
-@app.route('/start', methods=['GET'])
-def start():
-    if 'face_recognition_model.pkl' not in os.listdir('static'):
-        return render_template('home.html', totalreg=totalreg(),
-                               mess='There is no trained model in the static folder. Please add a new face to continue.')
-
-    cap = cv2.VideoCapture(0)
-    while True:
-        ret, frame = cap.read()
-        if not ret:
-            break
-        faces = extract_faces(frame)
-        if len(faces) > 0:
-            x, y, w, h = faces[0]
-            cv2.rectangle(frame, (x, y), (x + w, y + h), (86, 32, 251), 1)
-            cv2.rectangle(frame, (x, y), (x + w, y - 40), (86, 32, 251), -1)
-            face = cv2.resize(frame[y:y + h, x:x + w], (50, 50))
-            identified_person = identify_face(face.reshape(1, -1))[0]
-            add_attendance(identified_person)
-            cv2.putText(frame, f'{identified_person}', (x + 5, y - 5), cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 2)
-        cv2.imshow('Attendance', frame)
-        if cv2.waitKey(1) == 27:
-            break
-    cap.release()
-    cv2.destroyAllWindows()
-    names, rolls, times, l = extract_attendance()
-    return render_template('home.html', names=names, rolls=rolls, times=times, l=l, totalreg=totalreg())
-
-
-@app.route('/add', methods=['GET', 'POST'])
-def add():
-    newusername = request.form['newusername']
-    newuserid = request.form['newuserid']
-    userimagefolder = 'static/faces/' + newusername + '_' + str(newuserid)
-    if not os.path.exists(userimagefolder):
-        os.makedirs(userimagefolder)
-
-    i, j = 0, 0
-    cap = cv2.VideoCapture(0)
-    while i < nimgs:
-        ret, frame = cap.read()
-        if not ret:
-            break
-
-        faces = extract_faces(frame)
-        for (x, y, w, h) in faces:
-            cv2.rectangle(frame, (x, y), (x + w, y + h), (255, 0, 20), 2)
-            cv2.putText(frame, f'Images Captured: {i}/{nimgs}', (30, 30), cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 0, 20), 2,
-                        cv2.LINE_AA)
-            if j % 5 == 0:
-                name = f'{newusername}_{i}.jpg'
-                cv2.imwrite(os.path.join(userimagefolder, name), frame[y:y + h, x:x + w])
-                i += 1
-            j += 1
-        cv2.imshow('Adding new User', frame)
-        if cv2.waitKey(1) == 27:
-            break
-    cap.release()
-    cv2.destroyAllWindows()
-
-    train_model()
-    names, rolls, times, l = extract_attendance()
-    return render_template('home.html', names=names, rolls=rolls, times=times, l=l, totalreg=totalreg())
-
-
-if __name__ == '__main__':
-    app.run(debug=True)
+if __name__ == "__main__":
+    create_app().run(port=5000)
